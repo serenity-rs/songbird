@@ -300,14 +300,34 @@ impl AuxNetwork {
             GatewayEvent::DavePrepareTransition(ev) => {
                 self.dave_pending_transitions
                     .insert(ev.transition_id, ev.protocol_version);
+                if let Some(Err(e)) =
+                    self.dave_prepare_transition(ev.transition_id, ev.protocol_version)
+                {
+                    warn!(error = ?e, "failed to prepare DAVE transition");
+                }
 
-                if ev.transition_id == 0 {
-                    self.execute_dave_transition(ev.transition_id);
-                } else if ev.protocol_version == 0 {
+                // Handle downgrades to transport-only encryption
+                // https://daveprotocol.com/#downgrade-to-transport-only-encryption
+                if ev.protocol_version == 0 {
                     if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
                         dave_session.set_passthrough_mode(true, Some(120));
                     }
+                }
 
+                if ev.transition_id == 0 {
+                    // this transition is for reinit and can execute immediately
+                    match self.execute_dave_transition(ev.transition_id) {
+                        Ok(true) => {},
+                        Ok(false) => warn!("didn't execute DAVE transition with ID 0"),
+                        Err(e) => {
+                            // we should never hit an error with transition ID 0
+                            unreachable!(
+                                "should never get an error from executing transition ID 0, but got {}",
+                                e
+                            )
+                        },
+                    }
+                } else {
                     self.ws_client
                         .send_json(&GatewayEvent::from(DaveTransitionReady {
                             transition_id: ev.transition_id,
@@ -317,7 +337,15 @@ impl AuxNetwork {
                 }
             },
             GatewayEvent::DaveExecuteTransition(ev) => {
-                self.execute_dave_transition(ev.transition_id);
+                match self.execute_dave_transition(ev.transition_id) {
+                    Ok(true) => {}, // successful transition
+                    Ok(false) => warn!(
+                        "didn't execute DAVE transition for ID {} successfully",
+                        ev.transition_id
+                    ),
+                    Err(e) =>
+                        warn!(error = ?e, "failed to execute DAVE transition for ID {}", ev.transition_id),
+                }
             },
             GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
                 self.dave_protocol_version
@@ -376,17 +404,26 @@ impl AuxNetwork {
             },
             GatewayEvent::DaveMlsAnnounceCommitTransition(ev) => {
                 match self.dave_process_commit(&ev.commit_message) {
-                    Some(Ok(())) if ev.transition_id != 0 => {
+                    Some(Ok(true)) => {
                         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-                        self.dave_pending_transitions
-                            .insert(ev.transition_id, protocol_version);
-                        self.ws_client
-                            .send_json(&GatewayEvent::from(DaveTransitionReady {
-                                transition_id: ev.transition_id,
-                                protocol_version,
-                            }))
-                            .await?;
+                        if let Some(Err(e)) =
+                            self.dave_prepare_transition(ev.transition_id, protocol_version)
+                        {
+                            warn!(error = ?e, "failed to prepare DAVE transition");
+                        }
+
+                        // only store + signal non-zero transitions
+                        if ev.transition_id != 0 {
+                            self.dave_pending_transitions
+                                .insert(ev.transition_id, protocol_version);
+                            self.ws_client
+                                .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                    transition_id: ev.transition_id,
+                                    protocol_version,
+                                }))
+                                .await?;
+                        }
                     },
                     Some(Err(e)) => {
                         warn!("MLS commit errored: {e:?}");
@@ -403,21 +440,33 @@ impl AuxNetwork {
                             _ => {},
                         }
                     },
-                    Some(Ok(())) | None => {},
+                    Some(Ok(false)) => {
+                        debug!("dropping commit because not ready to transition");
+                    },
+                    None => {},
                 }
             },
             GatewayEvent::DaveMlsWelcome(ev) => match self.dave_process_welcome(&ev.welcome) {
-                Some(Ok(())) if ev.transition_id != 0 => {
+                Some(Ok(())) => {
                     let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-                    self.dave_pending_transitions
-                        .insert(ev.transition_id, protocol_version);
-                    self.ws_client
-                        .send_json(&GatewayEvent::from(DaveTransitionReady {
-                            transition_id: ev.transition_id,
-                            protocol_version,
-                        }))
-                        .await?;
+                    if let Some(Err(e)) =
+                        self.dave_prepare_transition(ev.transition_id, protocol_version)
+                    {
+                        warn!(error = ?e, "failed to prepare DAVE transition");
+                    }
+
+                    // only store + signal non-zero welcomes too
+                    if ev.transition_id != 0 {
+                        self.dave_pending_transitions
+                            .insert(ev.transition_id, protocol_version);
+                        self.ws_client
+                            .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                transition_id: ev.transition_id,
+                                protocol_version,
+                            }))
+                            .await?
+                    };
                 },
 
                 Some(Err(e)) => {
@@ -435,7 +484,7 @@ impl AuxNetwork {
                         _ => {},
                     }
                 },
-                Some(Ok(())) | None => {},
+                None => {},
             },
             other => {
                 trace!("Received other websocket data: {:?}", other);
@@ -445,10 +494,11 @@ impl AuxNetwork {
         Ok(())
     }
 
+    /// Returns true if the transition should be prepared, false if it was ignored.
     fn dave_process_commit(
         &mut self,
         commit_message: &[u8],
-    ) -> Option<Result<(), davey::errors::ProcessCommitError>> {
+    ) -> Option<Result<bool, davey::errors::ProcessCommitError>> {
         let mut dave_session_lock = self.dave_session.write().unwrap();
         let dave_session = (*dave_session_lock).as_mut()?;
 
@@ -459,14 +509,22 @@ impl AuxNetwork {
         &mut self,
         welcome: &[u8],
     ) -> Option<Result<(), davey::errors::ProcessWelcomeError>> {
+        // recognized user IDs already includes ourself because we added it first thing
+        let recognized_user_ids = self
+            .recognized_user_ids
+            .iter()
+            .map(|uid| uid.0)
+            .collect::<Vec<_>>();
+
         let mut dave_session_lock = self.dave_session.write().unwrap();
         let dave_session = (*dave_session_lock).as_mut()?;
 
-        Some(dave_session.process_welcome(welcome))
+        Some(dave_session.process_welcome(welcome, Some(&recognized_user_ids)))
     }
 
     async fn reinit_dave_session(&mut self) -> Result<(), DaveReinitError> {
         let protocol_version = self.dave_protocol_version.load(Ordering::Relaxed);
+        self.dave_pending_transitions.clear();
 
         if let Some(dave_protocol_version) = NonZeroU16::new(protocol_version) {
             let user_id = self.info.user_id.get();
@@ -499,24 +557,49 @@ impl AuxNetwork {
         Ok(())
     }
 
-    fn execute_dave_transition(&mut self, transition_id: u16) {
+    fn dave_prepare_transition(
+        &self,
+        transition_id: u16,
+        protocol_version: u16,
+    ) -> Option<Result<(), davey::errors::TransitionError>> {
+        let mut dave_session_lock = self.dave_session.write().unwrap();
+        let dave_session = (*dave_session_lock).as_mut()?;
+
+        Some(dave_session.prepare_transition(transition_id, protocol_version))
+    }
+
+    /// Execute a transition, switching the encryption key. Returns whether a prepared transition was executed.
+    fn execute_dave_transition(
+        &mut self,
+        transition_id: u16,
+    ) -> Result<bool, davey::errors::TransitionError> {
         let Some(new_version) = self.dave_pending_transitions.get(&transition_id).copied() else {
             warn!("Received DaveExecuteTransition for unknown transition ID {transition_id}");
-            return;
+            return Ok(false);
         };
         let old_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-        self.dave_protocol_version
-            .store(new_version, Ordering::Relaxed);
+        let mut success = false;
+        if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
+            if transition_id != 0 {
+                success = dave_session.execute_transition(transition_id)?;
 
-        // Upgraded from transport-only encryption
-        if transition_id > 0 && old_version == 0 && new_version != 0 {
-            if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-                dave_session.set_passthrough_mode(true, Some(10));
+                // Upgraded from transport-only encryption
+                if old_version == 0 && new_version != 0 {
+                    dave_session.set_passthrough_mode(false, Some(10));
+                }
             }
         }
 
+        // only set protocol version after successful transition
+        if success {
+            self.dave_protocol_version
+                .store(new_version, Ordering::Relaxed);
+        }
+
         self.dave_pending_transitions.remove(&transition_id);
+
+        Ok(success)
     }
 }
 
