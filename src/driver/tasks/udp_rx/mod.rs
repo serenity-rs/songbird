@@ -218,7 +218,7 @@ impl UdpRx {
                             return;
                         };
 
-                        if !dave_session.is_ready() || !dave_session.can_passthrough(user_id.0) {
+                        if !dave_session.is_ready() {
                             return;
                         }
 

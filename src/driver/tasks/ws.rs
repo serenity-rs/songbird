@@ -316,9 +316,16 @@ impl AuxNetwork {
 
                 if ev.transition_id == 0 {
                     // this transition is for reinit and can execute immediately
-                    if let Err(e) = self.execute_dave_transition(ev.transition_id) {
-                        // we should never hit an error with transition ID 0
-                        unreachable!("got error from executing transition ID 0: {}", e);
+                    match self.execute_dave_transition(ev.transition_id) {
+                        Ok(true) => {},
+                        Ok(false) => warn!("didn't execute DAVE transition with ID 0"),
+                        Err(e) => {
+                            // we should never hit an error with transition ID 0
+                            unreachable!(
+                                "should never get an error from executing transition ID 0, but got {}",
+                                e
+                            )
+                        },
                     }
                 } else {
                     self.ws_client
@@ -330,8 +337,14 @@ impl AuxNetwork {
                 }
             },
             GatewayEvent::DaveExecuteTransition(ev) => {
-                if let Err(e) = self.execute_dave_transition(ev.transition_id) {
-                    warn!(error = ?e, "failed to execute DAVE transition");
+                match self.execute_dave_transition(ev.transition_id) {
+                    Ok(true) => {}, // successful transition
+                    Ok(false) => warn!(
+                        "didn't execute DAVE transition for ID {} successfully",
+                        ev.transition_id
+                    ),
+                    Err(e) =>
+                        warn!(error = ?e, "failed to execute DAVE transition for ID {}", ev.transition_id),
                 }
             },
             GatewayEvent::DavePrepareEpoch(ev) if ev.epoch == 1 => {
@@ -399,14 +412,18 @@ impl AuxNetwork {
                         {
                             warn!(error = ?e, "failed to prepare DAVE transition");
                         }
-                        self.dave_pending_transitions
-                            .insert(ev.transition_id, protocol_version);
-                        self.ws_client
-                            .send_json(&GatewayEvent::from(DaveTransitionReady {
-                                transition_id: ev.transition_id,
-                                protocol_version,
-                            }))
-                            .await?;
+
+                        // only store + signal non-zero transitions
+                        if ev.transition_id != 0 {
+                            self.dave_pending_transitions
+                                .insert(ev.transition_id, protocol_version);
+                            self.ws_client
+                                .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                    transition_id: ev.transition_id,
+                                    protocol_version,
+                                }))
+                                .await?;
+                        }
                     },
                     Some(Err(e)) => {
                         warn!("MLS commit errored: {e:?}");
@@ -438,14 +455,18 @@ impl AuxNetwork {
                     {
                         warn!(error = ?e, "failed to prepare DAVE transition");
                     }
-                    self.dave_pending_transitions
-                        .insert(ev.transition_id, protocol_version);
-                    self.ws_client
-                        .send_json(&GatewayEvent::from(DaveTransitionReady {
-                            transition_id: ev.transition_id,
-                            protocol_version,
-                        }))
-                        .await?;
+
+                    // only store + signal non-zero welcomes too
+                    if ev.transition_id != 0 {
+                        self.dave_pending_transitions
+                            .insert(ev.transition_id, protocol_version);
+                        self.ws_client
+                            .send_json(&GatewayEvent::from(DaveTransitionReady {
+                                transition_id: ev.transition_id,
+                                protocol_version,
+                            }))
+                            .await?
+                    };
                 },
 
                 Some(Err(e)) => {
@@ -547,22 +568,21 @@ impl AuxNetwork {
         Some(dave_session.prepare_transition(transition_id, protocol_version))
     }
 
+    /// Execute a transition, switching the encryption key. Returns whether a prepared transition was executed.
     fn execute_dave_transition(
         &mut self,
         transition_id: u16,
-    ) -> Result<(), davey::errors::TransitionError> {
+    ) -> Result<bool, davey::errors::TransitionError> {
         let Some(new_version) = self.dave_pending_transitions.get(&transition_id).copied() else {
             warn!("Received DaveExecuteTransition for unknown transition ID {transition_id}");
-            return Ok(());
+            return Ok(false);
         };
         let old_version = self.dave_protocol_version.load(Ordering::Relaxed);
 
-        self.dave_protocol_version
-            .store(new_version, Ordering::Relaxed);
-
+        let mut success = false;
         if let Some(ref mut dave_session) = *self.dave_session.write().unwrap() {
-            if transition_id > 0 {
-                dave_session.execute_transition(transition_id)?;
+            if transition_id != 0 {
+                success = dave_session.execute_transition(transition_id)?;
 
                 // Upgraded from transport-only encryption
                 if old_version == 0 && new_version != 0 {
@@ -571,9 +591,15 @@ impl AuxNetwork {
             }
         }
 
+        // only set protocol version after successful transition
+        if success {
+            self.dave_protocol_version
+                .store(new_version, Ordering::Relaxed);
+        }
+
         self.dave_pending_transitions.remove(&transition_id);
 
-        Ok(())
+        Ok(success)
     }
 }
 
