@@ -90,12 +90,19 @@ pub trait EventHandler: Send + Sync {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum Event {
-    /// Periodic events rely upon two parameters: a *period*
-    /// and an optional *phase*.
+    /// Fires repeatedly with a *period* and an optional initial delay (*phase*).
     ///
-    /// If the *phase* is `None`, then the event will first fire
-    /// in one *period*. Periodic events repeat automatically
-    /// so long as the `action` in [`EventData`] returns `None`.
+    /// With `Some(phase)`, the first event fires after `phase`. With `None`,
+    /// it fires after one full period. As long as the action in [`EventData`]
+    /// returns `None`, each subsequent event fires one period after the last.
+    ///
+    /// For example, with a period of 3 seconds (`*` marks each firing):
+    ///
+    /// ```text
+    /// Seconds     0 1 2 3 4 5 6 7 8 9
+    /// Phase 1s    | *     *     *
+    /// No phase    |     *     *     *
+    /// ```
     ///
     /// [`EventData`]: EventData
     Periodic(Duration, Option<Duration>),
