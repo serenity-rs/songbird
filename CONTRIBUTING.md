@@ -76,5 +76,12 @@ Your code must be formatted using `cargo +nightly fmt --all`, and must not add a
 
 These commands are included in `cargo make ready`.
 
+# AI Usage
+Line-based autocomplete tools (such as GitHub Copilot's inline suggestions) are acceptable to use when contributing to this project.
+
+However, generating entire functions, structs, or other substantial code blocks using AI tools is not permitted. Similarly, using LLMs to write documentation, comments, or other prose content is not allowed.
+
+All contributions should represent your own understanding and work. AI tools may assist with syntax and boilerplate, but the logic, design, and written content must be your own.
+
 [cargo make]: https://github.com/sagiegurari/cargo-make
 [our architecture document]: ARCHITECTURE.md
